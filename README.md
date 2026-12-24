@@ -1,422 +1,188 @@
-# I²C Protocol Implementation and Verification
+# I2C Multi-Device Controller IP with UVM Verification
 
-A complete RTL implementation of the I²C (Inter-Integrated Circuit) communication protocol with comprehensive UVM-based verification infrastructure. This repository demonstrates industry-standard verification methodologies and modular RTL design principles.
+A SystemVerilog implementation of an I2C bus with two addressable devices sharing an open-drain SDA/SCL line, together with three UVM verification environments: a system-level environment exercising both devices end-to-end, and block-level environments for the I2C controller and the I2C pattern detector.
 
-## 📋 Table of Contents
+## Table of Contents
 
-- [Protocol Overview](#protocol-overview)
-- [Design Architecture](#design-architecture)
-- [RTL Implementation Details](#rtl-implementation-details)
-- [UVM Verification Environment](#uvm-verification-environment)
-- [Directory Structure](#directory-structure)
-- [Getting Started](#getting-started)
+- [What This Project Contains](#what-this-project-contains)
+- [RTL Architecture](#rtl-architecture)
+- [UVM Verification Environments](#uvm-verification-environments)
+- [Repository Structure](#repository-structure)
+- [Tools](#tools)
+- [How to Simulate](#how-to-simulate)
+- [FPGA Target](#fpga-target)
 - [References](#references)
 
-## Protocol Overview
+## What This Project Contains
 
-### I²C Communication Fundamentals
+### RTL (`rtl/`)
 
-I²C is a multi-controller, multi-target serial communication protocol using two bidirectional lines:
+- **`I2C.sv`** — a single I2C device. It instantiates the four functional blocks below and ties their outputs onto shared `SDA`/`SCL` nets declared as `wand` (wired-AND), which models open-drain bus behavior: any block driving a 0 pulls the line low.
+- **`I2C_top_design.sv`** — the system top. It connects **two `I2C` devices with target addresses `7'h01` and `7'h10`** to one common SDA/SCL bus, so both devices see every transaction and the pattern detector decides whether a transaction is addressed to them.
+- **`I2C_Controller.sv`** — the bus controller (master) state machine: START/STOP/restart generation, address phase, data phase, and ACK handling. It generates SCL through an internal **`clock_divider`** (parameters default to a 1 MHz local clock divided down to a 100 kHz forwarded SCL).
+- **`I2C_Pattern_Detector.sv`** — protocol front-end of each device: detects START/STOP conditions on SDA/SCL, matches the 7-bit address that follows a START against the device's configured `ADDRESS` parameter, and decodes the R/W bit to enable the receiver (read) or transmitter (write) paths.
+- **`I2C_Receiver.sv`** — serial-to-parallel conversion of data received from the bus, returning `controller_data_rsp` to the application interface.
+- **`I2C_Transmitter.sv`** — parallel-to-serial conversion of data driven onto SDA when the device is being read.
 
-- **SDA (Serial Data)**: Bidirectional data line for transmitting addresses and data
-- **SCL (Serial Clock)**: Bidirectional clock line for synchronization
+Each block's request/response interface (`controller_data_req`, `controller_addr_req`, `controller_valid_req`, `controller_operation_req`, `controller_restart_req`, `controller_data_rsp`) is parameterizable in `DATA_WIDTH` (default 8) and `ADDR_WIDTH` (default 7).
 
-Both lines utilize **pull-up resistors**, establishing a default logic high state. Devices can only pull lines low, creating a wired-AND configuration that enables multi-controller operation.
+## RTL Architecture
 
-### Core Protocol Mechanics
+```mermaid
+flowchart TB
+    APP1["Application interface 1"]
+    APP2["Application interface 2"]
 
-#### Data Validity Rule
-The fundamental timing requirement: SDA must remain stable whenever SCL is high. SDA transitions are only permitted when SCL is low. Violations of this rule define START and STOP conditions.
+    subgraph TOP["I2C_top_design"]
+        subgraph DEV1["I2C device 1 - ADDRESS = 7'h01"]
+            PD1["I2C_Pattern_Detector<br/>(START/STOP detect, address match)"]
+            CT1["I2C_Controller<br/>(bus master FSM + clock_divider)"]
+            RX1["I2C_Receiver"]
+            TX1["I2C_Transmitter"]
+        end
+        subgraph DEV2["I2C device 2 - ADDRESS = 7'h10"]
+            PD2["I2C_Pattern_Detector"]
+            CT2["I2C_Controller"]
+            RX2["I2C_Receiver"]
+            TX2["I2C_Transmitter"]
+        end
+        SDA["SDA  (wand - wired-AND, open drain)"]
+        SCL["SCL  (wand)"]
+    end
 
-#### START Condition
-Initiated by the controller when SDA transitions from high to low while SCL remains high. This signals the beginning of a transaction and alerts all targets on the bus.
+    BUS(("Shared I2C bus"))
 
-#### STOP Condition
-Generated when SDA transitions from low to high while SCL is high. This indicates transaction completion and returns the bus to idle state.
+    APP1 --> CT1
+    APP2 --> CT2
+    CT1 --> RX1
+    CT1 --> TX1
+    CT2 --> RX2
+    CT2 --> TX2
+    PD1 --> RX1
+    PD1 --> TX1
+    PD2 --> RX2
+    PD2 --> TX2
 
-#### Transaction Frame Structure
-
-A complete I²C transaction consists of:
-1. START condition generation
-2. 7-bit target address transmission plus R/W bit
-3. ACK/NACK from target
-4. Data byte(s) transmission (8 bits each)
-5. ACK/NACK after each byte
-6. STOP condition generation
-
-#### Acknowledgment Protocol
-
-**ACK (Acknowledge)** - Target pulls SDA low during the 9th clock cycle:
-- Confirms successful data reception
-- Indicates readiness for additional data
-- Validates address match
-
-**NACK (Not Acknowledge)** - SDA remains high during 9th clock cycle:
-- Target address not present on bus
-- Target unable to receive (busy with real-time operations)
-- Target doesn't recognize command or data
-- Target buffer full, cannot accept more data
-- Controller-receiver signaling end of transfer
-
-#### Restart Condition
-A START condition generated without a preceding STOP, allowing the controller to maintain bus ownership while initiating a new transaction. Essential for combined read/write operations.
-
-## Design Architecture
-
-### System Block Diagram
+    PD1 & CT1 & RX1 & TX1 --> SDA
+    PD2 & CT2 & RX2 & TX2 --> SDA
+    CT1 & CT2 --> SCL
+    SDA --- BUS
+    SCL --- BUS
+```
 
 ![Block Diagram](images/block_diagram.png)
 
-### Module Responsibilities
+## UVM Verification Environments
 
-**I2C_Interface**
-- Top-level wrapper providing clean external interface
-- Signal routing between internal modules and I/O ports
-- Pull-up resistor simulation for SDA and SCL
-- Tri-state buffer management
+All three testbenches are UVM 1.2 environments with a common structure: sequence items, randomized and directed sequences, a virtual sequence, sequencer, driver, monitor, agent (active/passive configurable through `i2c_config_class`), scoreboard, and a test class. The `*_top.sv` modules instantiate the DUT, generate the clock, register the virtual interface in `uvm_config_db`, and call `run_test`.
 
-**I2C_Controller**
-- Master state machine controlling transaction flow
-- START and STOP condition generation
-- Byte-level transmission sequencing
-- ACK/NACK detection and response
-- Error detection and reporting
+### System-level environment — `tb/top/`
 
-**I2C_Pattern_Detector**
-- START condition detection (SDA falling edge when SCL high)
-- STOP condition detection (SDA rising edge when SCL high)
-- Address matching against configured target address
-- R/W bit extraction and validation
-
-**I2C_Transmitter**
-- Parallel-to-serial data conversion
-- SDA line driving with proper timing
-- Tri-state control during ACK cycles
-- MSB-first bit ordering
-- SCL synchronization
-
-**I2C_Receiver**
-- Serial-to-parallel data conversion
-- SDA sampling at appropriate clock edges
-- ACK/NACK generation
-- Data buffering
-
-## RTL Implementation Details
-
-### I2C_Controller Design
-
-The controller implements a comprehensive state machine managing all transaction phases:
-
-**State Machine Architecture:**
-- **IDLE**: Waiting for transaction request, monitoring bus
-- **START**: Generating START condition, preparing address phase
-- **ADDR_PHASE**: Transmitting 7-bit address and R/W bit
-- **ACK_CHECK**: Monitoring target acknowledgment
-- **DATA_PHASE**: Transmitting or receiving data bytes
-- **ACK_WAIT**: Handling acknowledgment after data
-- **RESTART**: Generating restart condition for consecutive transactions
-- **STOP**: Generating STOP condition, returning to IDLE
-- **ERROR**: Handling protocol violations, timeouts, NACK responses
-
-### I2C_Pattern_Detector Design
-
-**Edge Detection Logic:**
-Implements dual-edge detection on SDA while monitoring SCL state. Captures previous SDA state to identify transitions qualifying as START or STOP conditions.
-
-**Address Matching:**
-- Captures 7 address bits following START detection
-- Compares with parameterized target address
-- Generates match signal driving subsequent operations
-- Separates R/W bit for operation determination
-
-### I2C_Transmitter Design
-
-**Shift Register Implementation:**
-Loads parallel data and shifts out serially, MSB first. Bit counter tracks transmission progress through 8-bit sequence.
-
-**Timing Coordination:**
-Ensures data settles on SDA before SCL rises, maintaining setup time. Holds data stable throughout SCL high period. Changes data only when SCL is low.
-
-### I2C_Receiver Design
-
-**Sampling Strategy:**
-Captures SDA value on SCL rising edge or at mid-point of high period. Input synchronization through multi-stage flip-flops prevents metastability.
-
-**Shift Register:**
-Accumulates 8 bits into parallel format. Bit counter determines when complete byte received.
-
-**ACK Generation Logic:**
-After receiving 8 bits, pulls SDA low during 9th clock to acknowledge, or leaves high for NACK.
-
-## UVM Verification Environment
-
-### Verification Architecture Overview
-
-The verification strategy employs a three-tier approach:
-
-1. **Block-Level Verification**: Individual module testing with focused stimulus
-2. **Integration Verification**: Multi-module interaction validation
-3. **System-Level Verification**: Complete protocol compliance checking
-
-### UVM Testbench Hierarchy
-
-#### Block Level Environment
-![Block Level UVM Environment](images/uvm_env_1.png)
-
-#### System Level Environment
 ![System Level UVM Environment](images/uvm_env_2.png)
 
-### UVM Component Descriptions
+- Instantiates `I2C_top_design` (both devices on one bus) and two `I2C_interface` instances.
+- Two **active `I2C_Controller` agents** (one per device, addresses `7'h01` and `7'h10`) and two **passive `I2C_Pattern_Detector` agents**, all configured through `i2c_config_class` objects in `I2C_enviroment` (`I2C_enviroment.sv`).
+- Four scoreboards: one `I2C_Controller` scoreboard and one `I2C_Pattern_Detector` scoreboard per device, each fed from its agent's analysis port.
+- The virtual sequence (`I2C_virtual_sequence.sv`) runs transactions against both sequencers, and two SystemVerilog assertion checkers (`I2C_assertion1.sv`, `I2C_assertion2.sv`) are **bound into the design** from `I2C_top.sv` to check protocol behavior around each device's pattern detector.
+- Simulation entry point: `work.I2C_top`, test `I2C_test_class`.
 
-#### Sequence Item (Transaction)
+### Controller block-level environment — `tb/controller/`
 
-**I2C_Controller_sequence_item:**
-Defines transaction-level stimulus containing:
-- Data payload
-- Target address
-- Operation type (read/write)
-- Transaction valid indicator
-- Restart flag
-- Error injection fields
+![Block Level UVM Environment](images/uvm_env_1.png)
 
-**I2C_Pattern_Detector_sequence_item:**
-Captures protocol-level events:
-- SDA and SCL states
-- START/STOP detection flags
-- Address match indicators
-- ACK/NACK values
+- Verifies `I2C_Controller` (plus `clock_divider`) in isolation with a single interface/agent.
+- Active agent with driver/monitor/sequencer; scoreboard (`I2C_Controller_scoreboard.sv`) checks monitored transactions against expected behavior.
+- Sequence library: a randomized sequence plus directed sequences for restart (`I2C_Controller_directed_restart_sequence.sv`), read-transaction and write-transaction STARTs, and two STOP-condition scenarios (stop with SDA state, stop validity).
+- Simulation entry point: `work.I2C_Controller_top`.
 
-#### Sequences
+### Pattern detector block-level environment — `tb/pattern_detector/`
 
-**Randomized Sequences:**
-Apply constrained-random stimulus across valid parameter space. Constraints ensure legal I²C protocol adherence while exploring corner cases.
+- Verifies `I2C_Pattern_Detector` in isolation: agent, monitor, scoreboard, and an SVA checker file (`I2C_Pattern_Detector_assertion.sv`).
+- Sequence library: randomized sequence plus directed sequences for START, STOP, read, write, address match, wrong address, and reset behavior.
+- Simulation entry point: `work.I2C_Pattern_Detector_top`.
 
-**Directed Sequences:**
-Target specific scenarios:
-- **Restart Sequence**: Validates restart condition generation without STOP
-- **Read Transaction**: Complete read operation from addressed target
-- **Write Transaction**: Full write operation with data transfer
-- **STOP Sequences**: Various STOP condition scenarios
-- **Address Sequences**: Address matching and mismatching cases
-- **Wrong Address**: Tests behavior when address doesn't match
-
-#### Sequencer
-
-**I2C_Controller_sequencer:**
-Manages sequence execution, arbitrates between concurrent sequences, controls sequence flow.
-
-**I2C_Pattern_Detector_sequencer:**
-Coordinates pattern-specific test sequences.
-
-#### Virtual Sequences
-
-**I2C_Controller_virtual_sequence:**
-Orchestrates multiple sequences running on the controller sequencer, enabling complex multi-phase transaction testing.
-
-**I2C_Pattern_Detector_virtual_sequence:**
-Combines pattern detection sequences for comprehensive protocol verification.
-
-**I2C_virtual_sequence (System-Level):**
-Coordinates sequences across multiple agents, synchronizing controller and target behaviors for end-to-end validation.
-
-#### Driver
-
-**I2C_Controller_driver:**
-Receives sequence items from sequencer, converts to pin-level stimulus on DUT interface. Implements precise timing for START/STOP generation, manages SDA/SCL toggling according to protocol.
-
-**I2C_Pattern_Detector_driver:**
-Applies low-level SDA/SCL patterns for pattern detection testing.
-
-#### Monitor
-
-**I2C_Controller_monitor:**
-Observes DUT controller interface, reconstructs high-level transactions from pin activity. Broadcasts transactions via analysis port for scoreboard consumption.
-
-**I2C_Pattern_Detector_monitor:**
-Tracks SDA/SCL transitions, detects protocol events (START, STOP, ACK/NACK), captures address and data bytes.
-
-#### Scoreboard
-
-**I2C_Controller_scoreboard:**
-Implements reference model predicting expected DUT responses. Compares monitor-captured transactions against predictions. Reports mismatches as errors. Tracks transaction counts.
-
-**I2C_Pattern_Detector_scoreboard:**
-Validates pattern detection accuracy, confirms START/STOP timing, verifies address matching logic.
-
-#### Agent
-
-**I2C_Controller_agent:**
-Encapsulates driver, monitor, and sequencer for the controller interface. Configurable as active (driving signals) or passive (monitoring only).
-
-**I2C_Pattern_Detector_agent:**
-Packages pattern detection components. Typically configured as passive for system-level testing.
-
-#### Environment
-
-**I2C_Controller_environment:**
-Instantiates controller agent, scoreboard, and coverage collector. Connects components via analysis ports. Configures agent operation modes.
-
-**I2C_Pattern_Detector_environment:**
-Assembles pattern detector verification components.
-
-**I2C_environment (System-Level):**
-Integrates both controller and pattern detector agents, system scoreboard, protocol checkers, and comprehensive coverage collector.
-
-#### Test
-
-**I2C_Controller_test:**
-Base test class establishing environment, applying configuration object, running sequences. Derived tests customize sequence selection and parameters.
-
-**I2C_Pattern_Detector_test:**
-Focused on pattern detection scenarios.
-
-**I2C_test (System-Level):**
-Comprehensive protocol testing combining controller and target operations.
-
-#### Testbench Top
-
-**I2C_Controller_top:**
-SystemVerilog module instantiating DUT, interface, clock generation, and test invocation.
-
-**I2C_Pattern_Detector_top:**
-Top-level for pattern detector verification.
-
-**I2C_top (System-Level):**
-Complete system testbench with multiple I²C modules interconnected.
-
-### Assertions
-
-**I2C_Pattern_Detector_assertions:**
-SystemVerilog assertions verifying:
-- START condition timing (SDA falls before SCL)
-- STOP condition timing (SDA rises before SCL)
-- Data stability (SDA constant when SCL high)
-- ACK/NACK protocol compliance
-- Setup and hold time requirements
-
-**I2C_assertion1 & I2C_assertion2:**
-System-level protocol checks validating complete transaction sequences.
-
-## Directory Structure
+## Repository Structure
 
 ```
-I2C-Protocol-Implementation/
-│
-├── I2C.do
-├── I2C.list
-│
-├── I2C_Controller.do
-├── I2C_Controller.list
-│
-├── I2C_Pattern_Detector.do
-├── I2C_Pattern_Detector.list
-│
-├── I2C/
-│   ├── I2C.pdf
-│   ├── I2C.sv
-│   ├── I2C_agent.sv
-│   ├── I2C_assertion1.sv
-│   ├── I2C_assertion2.sv
-│   ├── I2C_configuration_object.sv
-│   ├── I2C_environment.sv
-│   ├── I2C_interface.sv
-│   ├── I2C_Receiver.sv
-│   ├── I2C_test.sv
-│   ├── I2C_top.sv
-│   ├── I2C_top_design.sv
-│   ├── I2C_Transmitter.sv
-│   ├── I2C_verificationplan.pdf
-│   └── I2C_virtual_sequence.sv
-│
-├── I2C_Controller/
-│   ├── clock_divider.sv
-│   ├── controller_verificationplan.pdf
-│   ├── I2C_configuration_object.sv
-│   ├── I2C_Controller.log
-│   ├── I2C_Controller.sv
-│   ├── I2C_Controller_agent.sv
-│   ├── I2C_Controller_directed_restart_sequence.sv
-│   ├── I2C_Controller_directed_start_transaction_read_sequence.sv
-│   ├── I2C_Controller_directed_start_transaction_write_sequence.sv
-│   ├── I2C_Controller_directed_stop_SDA_sequence.sv
-│   ├── I2C_Controller_directed_stop_valid_sequence.sv
-│   ├── I2C_Controller_driver.sv
-│   ├── I2C_Controller_environment.sv
-│   ├── I2C_Controller_monitor.sv
-│   ├── I2C_Controller_randomized_sequence.sv
-│   ├── I2C_Controller_scoreboard.sv
-│   ├── I2C_Controller_sequence_item.sv
-│   ├── I2C_Controller_sequencer.sv
-│   ├── I2C_Controller_test.sv
-│   ├── I2C_Controller_top.sv
-│   ├── I2C_Controller_virtual_sequence.sv
-│   └── I2C_interface.sv
-│
-└── I2C_Patten_detector/
-    ├── I2C_configuration_object.sv
-    ├── I2C_interface.sv
-    ├── I2C_Pattern_Detector.log
-    ├── I2C_Pattern_Detector.sv
-    ├── I2C_Pattern_Detector_agent.sv
-    ├── I2C_Pattern_Detector_assertion.sv
-    ├── I2C_Pattern_Detector_directed_address_sequence.sv
-    ├── I2C_Pattern_Detector_directed_read_sequence.sv
-    ├── I2C_Pattern_Detector_directed_reset_sequence.sv
-    ├── I2C_Pattern_Detector_directed_start_sequence.sv
-    ├── I2C_Pattern_Detector_directed_stop_sequence.sv
-    ├── I2C_Pattern_Detector_directed_write_sequence.sv
-    ├── I2C_Pattern_Detector_directed_wrong_address_sequence.sv
-    ├── I2C_Pattern_Detector_driver.sv
-    ├── I2C_Pattern_Detector_environment.sv
-    ├── I2C_Pattern_Detector_monitor.sv
-    ├── I2C_Pattern_Detector_randomized_sequence.sv
-    ├── I2C_Pattern_Detector_scoreboard.sv
-    ├── I2C_Pattern_Detector_sequence_item.sv
-    ├── I2C_Pattern_Detector_sequencer.sv
-    ├── I2C_Pattern_Detector_test.sv
-    ├── I2C_Pattern_Detector_top.sv
-    ├── I2C_Pattern_Detector_virtual_sequence.sv
-    └── pattern_detector_verificationplan.pdf
+I2C/
+├── rtl/                            # Synthesizable design
+│   ├── I2C.sv                      #   Single I2C device (detector + controller + rx + tx)
+│   ├── I2C_top_design.sv           #   Two devices (7'h01, 7'h10) on one open-drain bus
+│   ├── I2C_Controller.sv           #   Bus controller (master) FSM
+│   ├── I2C_Pattern_Detector.sv     #   START/STOP detection + address matching
+│   ├── I2C_Receiver.sv             #   Serial-to-parallel receive path
+│   ├── I2C_Transmitter.sv          #   Parallel-to-serial transmit path
+│   └── clock_divider.sv            #   SCL clock divider used by the controller
+├── tb/
+│   ├── top/                        # System-level UVM environment (both devices)
+│   ├── controller/                 # Block-level UVM environment for I2C_Controller
+│   └── pattern_detector/           # Block-level UVM environment for I2C_Pattern_Detector
+├── sim/                            # Simulation scripts and compile file lists
+│   ├── I2C.do                      #   ModelSim/Questa - system-level
+│   ├── I2C_Controller.do           #   ModelSim/Questa - controller block-level
+│   ├── I2C_Pattern_Detector.do     #   ModelSim/Questa - pattern-detector block-level
+│   ├── i2c_vcs.do                  #   Synopsys VCS    - system-level
+│   ├── controller_run.do           #   Synopsys VCS    - controller block-level
+│   ├── pattern_detector_run.do     #   Synopsys VCS    - pattern-detector block-level
+│   ├── I2C.list                    #   Compile file list - system-level
+│   ├── I2C_Controller.list         #   Compile file list - controller block-level
+│   └── I2C_Pattern_Detector.list   #   Compile file list - pattern-detector block-level
+├── docs/                           # Specification and verification plans
+│   ├── I2C_specification.pdf
+│   ├── I2C_verification_plan.pdf
+│   ├── I2C_Controller_verification_plan.pdf
+│   └── I2C_Pattern_Detector_verification_plan.pdf
+├── constraints/
+│   └── Constraints_basys3.xdc      # Xilinx Basys3 pin/timing constraints
+├── images/                         # Diagrams used in this README
+└── README.md
 ```
 
-### Implementation Flow
+Simulation outputs (work libraries, logs, transcripts, waveform and coverage databases) are git-ignored and are not part of the repository; run the flows below to generate them.
 
-1. **RTL Elaboration**: Design analysis and hierarchy expansion
-2. **Synthesis**: Logic optimization and technology mapping
-3. **Place and Route**: Physical implementation on target device
-4. **Static Timing Analysis**: Verification of timing requirements
-5. **Bitstream Generation**: Final programming file creation
+## Tools
 
-## Getting Started
+| Purpose | Tool | Evidence in repo |
+|---|---|---|
+| Simulation | Siemens ModelSim / Questa Sim | `sim/*.do` (`vlib`, `vlog -f`, `vsim -coverage`, `coverage save *.ucdb`) |
+| Simulation | Synopsys VCS + Verdi | `sim/i2c_vcs.do`, `sim/controller_run.do`, `sim/pattern_detector_run.do` (`vcs -ntb_opts uvm-1.2`, FSDB dumping) |
+| Methodology | UVM 1.2 (IEEE 1800.2) | `-ntb_opts uvm-1.2` / `-uvmcontrol=all` in every script |
+| FPGA implementation | Xilinx Vivado (Basys3 board) | `constraints/Constraints_basys3.xdc` |
 
-### Prerequisites
+## How to Simulate
 
-**Simulation Tools:**
-- Questasim/ModelSim 10.7+ or Vivado Simulator 2020.1+
-- UVM 1.2 library (IEEE 1800.2)
+All scripts are intended to be run **from the `sim/` directory** — the file lists reference RTL and testbench sources with paths relative to it.
 
-**Synthesis Tools:**
-- Xilinx Vivado 2020.1+ or Synopsys Design Compiler
+### ModelSim / Questa Sim
 
-**Languages:**
-- SystemVerilog (IEEE 1800-2017) for verification
-- Verilog (IEEE 1364-2005) for RTL
+```tcl
+cd sim
+vsim -do I2C.do                   # system-level: two devices on one bus (top UVM env)
+vsim -do I2C_Controller.do       # controller block-level env
+vsim -do I2C_Pattern_Detector.do # pattern-detector block-level env
+```
 
-### Running Simulations
+Each script creates the `work` library, compiles the corresponding file list with `+cover`, loads the UVM-enabled simulation with `+acc` visibility, adds waveform signals to the window, and saves coverage on exit to a `.ucdb`.
 
-**Block-Level Controller Simulation:**
-Navigate to simulation scripts and execute controller testbench. Waveforms and coverage reports generated in designated directories.
+### Synopsys VCS / Verdi
 
-**Block-Level Pattern Detector Simulation:**
-Run pattern detector testbench for focused verification of START/STOP detection and address matching.
+```bash
+cd sim
+bash i2c_vcs.do                   # system-level env
+bash controller_run.do            # controller block-level env
+bash pattern_detector_run.do      # pattern-detector block-level env
+```
 
-**System-Level Simulation:**
-Execute complete system tests validating end-to-end protocol operation across multiple modules.
+The VCS scripts compile with `-sverilog -ntb_opts uvm-1.2 -kdb -debug_access+all+reverse` and run `simv` with UVM/Verdi tracing. Notes:
 
-### Synthesis
+- The scripts `export VERDI_HOME` / `VCS_HOME` with site-specific install paths — adjust them to your environment first.
+- `controller_run.do` dumps FSDB waveforms through Verdi's PLI and expects a `dump.tcl` ucli script (not included in the repo) at runtime.
 
-Use provided TCL scripts to synthesize design for target FPGA. Review timing and utilization reports in synthesis/reports directory.
+## FPGA Target
 
-## 📚 References
+`constraints/Constraints_basys3.xdc` targets a Xilinx Basys3 (Artix-7) board. The system clock pin (`W5`) and configuration settings are constrained; the remaining board I/O is commented out and should be mapped to your top-level port names if you bring the design onto the board.
 
-- I²C Specification: NXP Semiconductors UM10204
+## References
+
+- I2C-bus specification, NXP Semiconductors (UM10204)
+- `docs/` — the I2C specification copy and the per-block verification plans shipped with this repository

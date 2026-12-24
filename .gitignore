@@ -1,0 +1,24 @@
+# ModelSim / Questa Sim
+work/
+*.wlf
+transcript
+*.ucdb
+
+# Synopsys VCS / Verdi
+simv
+simv.daidir/
+csrc/
+ucli.key
+vc_hdrs.h
+*.fsdb
+novas*
+verdiLog/
+
+# Logs and waveforms
+*.log
+*.vcd
+*.wdb
+
+# Editor / OS noise
+*.bak
+*.swp
